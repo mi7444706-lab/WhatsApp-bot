@@ -1,11 +1,40 @@
 import os
-from flask import Flask, request
+import time
+from flask import Flask, abort, request
+from werkzeug.middleware.proxy_fix import ProxyFix
+from twilio.request_validator import RequestValidator
 from twilio.twiml.messaging_response import MessagingResponse
 import anthropic
 
 app = Flask(__name__)
+# Render runs behind a proxy: restore the public https URL that Twilio signed
+app.wsgi_app = ProxyFix(app.wsgi_app, x_proto=1, x_host=1)
 
-client = anthropic.Anthropic(api_key=os.environ.get("ANTHROPIC_API_KEY"))
+# Twilio waits about 15 seconds, so give up before that and do not retry
+client = anthropic.Anthropic(
+    api_key=os.environ.get("ANTHROPIC_API_KEY"), timeout=12.0, max_retries=0
+)
+
+# Recent chat per customer. Kept in memory only, so a restart clears it.
+HISTORY_SECONDS = 6 * 60 * 60
+MAX_MESSAGES = 10
+chats = {}
+
+
+def is_from_twilio():
+    token = os.environ.get("TWILIO_AUTH_TOKEN")
+    if not token:
+        app.logger.error("TWILIO_AUTH_TOKEN is not set; rejecting request")
+        return False
+    signature = request.headers.get("X-Twilio-Signature", "")
+    return RequestValidator(token).validate(request.url, request.form, signature)
+
+
+def recent_history(sender):
+    now = time.time()
+    for key in [k for k, v in chats.items() if now - v[0] > HISTORY_SECONDS]:
+        del chats[key]
+    return chats.get(sender, (now, []))[1]
 
 SYSTEM_PROMPT = """তুমি একজন গার্মেন্টস হোলসেল ব্যবসার কাস্টমার সার্ভিস প্রতিনিধি। তোমার নাম ইমরান ভাই। তুমি বাংলাদেশের একটি wholesale garments ব্যবসার হয়ে কথা বলছ।
 
@@ -55,24 +84,39 @@ SYSTEM_PROMPT = """তুমি একজন গার্মেন্টস হ�
 
 @app.route("/webhook", methods=["POST"])
 def webhook():
+    if not is_from_twilio():
+        abort(403)
+
     incoming_msg = request.values.get("Body", "").strip()
-    
+    sender = request.values.get("From", "")
+
     response = MessagingResponse()
     msg = response.message()
-    
+
+    # Photos and voice notes arrive with no text
+    if not incoming_msg:
+        msg.body("অনুগ্রহ করে আপনার প্রশ্নটি লিখে পাঠান। 🙏")
+        return str(response)
+
+    messages = recent_history(sender) + [{"role": "user", "content": incoming_msg}]
+
     try:
         result = client.messages.create(
             model="claude-haiku-4-5-20251001",
             max_tokens=500,
             system=SYSTEM_PROMPT,
-            messages=[
-                {"role": "user", "content": incoming_msg}
-            ]
+            messages=messages
         )
-        reply = result.content[0].text
-    except Exception as e:
+        # WhatsApp through Twilio allows up to 1600 characters
+        reply = result.content[0].text[:1600]
+        chats[sender] = (
+            time.time(),
+            (messages + [{"role": "assistant", "content": reply}])[-MAX_MESSAGES:],
+        )
+    except Exception:
+        app.logger.exception("Claude request failed")
         reply = "দুঃখিত, এই মুহূর্তে সমস্যা হচ্ছে। একটু পরে আবার চেষ্টা করুন। 🙏"
-    
+
     msg.body(reply)
     return str(response)
 
